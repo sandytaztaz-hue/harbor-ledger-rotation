@@ -10,6 +10,15 @@ Two modes:
     normalised 24h washout (down a lot is good) blended with 3h confirmation,
     held as a tilted basket capped at 24.5% each, with exposure scaled by
     market trend, an early-history ramp, a wide stop, and a trade-count guard.
+    When the equal-weight market trend is clearly positive the rider switches
+    to a buy-and-hold-plus posture instead: near-full exposure across all
+    seven assets (an equal-weight base blended toward a risk-on beta
+    profile, plus a momentum tilt toward recent winners, no ramp penalty),
+    rebalanced only lightly so winners can run and fees stay low.  The
+    blind first decision starts from that same near-fully-invested posture
+    rather than sitting in cash.  Entry/exit thresholds use hysteresis, a
+    minimum dwell and a re-entry cooldown so the mode does not flip-flop
+    on noise; a sharp break exits at once and the washout posture resumes.
 
 Protocol: newline-delimited JSON on stdin (hello / batch / done), one JSON
 reply line per batch on stdout.  Standard library only, no randomness, no
@@ -61,10 +70,36 @@ LEDGER_SOL_CLOSE = 1020618621
 
 RIDER_CAP = 0.245
 REBAL_EVERY = 5
-BAND_FRAC = 0.025
+BAND_FRAC = 0.035
 ADJUST = 0.75
 STOP_FRAC = 0.12
 TRAIL_FRAC = 0.14
+# Strong-uptrend (buy-and-hold-plus) mode.  Entry needs a clearly positive
+# equal-weight trend on at least one horizon; exit needs a clearly broken
+# one, so there is a wide dead zone between the two.  Rebalancing is rarer
+# and the no-trade band wider than in washout mode: in a rising tape the
+# cheapest alpha is simply staying invested and letting winners drift up.
+UP_REBAL_EVERY = 12
+UP_BAND_FRAC = 0.06
+UP_FLOOR = 0.055
+UP_MIN_DWELL = 8
+UP_ADJUST = 0.35
+UP_TILT_MID = 0.7
+UP_TILT_LONG = 0.8
+UP_TILT_SHORT = 0.25
+UP_TILT_MIN = -0.05
+UP_TILT_MAX = 0.07
+# Risk-on beta prior: in a Solana-led rally the memecoins (FARTCOIN,
+# POPCAT, WIF) systematically outrun SOL, while WETH and the liquid-
+# staking JITOSOL lag it.  The uptrend base weight blends equal weight
+# with this beta profile so the basket carries more market beta than
+# buy-and-hold exactly when beta is being paid, instead of diluting the
+# rally in the calmest assets.
+UP_BETA = {
+    "FARTCOIN": 1.25, "JITOSOL": 0.85, "POPCAT": 1.30, "RAY": 1.10,
+    "SOL": 1.00, "WETH": 0.60, "WIF": 1.20,
+}
+UP_BETA_STRENGTH = 0.65
 MAX_SLIPPAGE_BPS = 100
 MIN_NOTIONAL_USDC = 1.0
 
@@ -86,6 +121,9 @@ class Bot:
         self.peak_price = {}
         self.had_position = set()
         self.rider_target = None
+        self.up_mode = False
+        self.up_since = -10 ** 9
+        self.up_exit_at = -10 ** 9
 
     # ---------- hello ----------
     def on_hello(self, msg):
@@ -211,6 +249,7 @@ class Bot:
     def rider_scores(self):
         scores = {}
         ret_long = {}
+        ret_mid = {}
         ret_short = {}
         for sym in SYMS:
             h = self.hist[sym]
@@ -218,11 +257,14 @@ class Bot:
             if m < 2:
                 scores[sym] = 0.0
                 ret_long[sym] = 0.0
+                ret_mid[sym] = 0.0
                 ret_short[sym] = 0.0
                 continue
             look_l = min(24, m - 1)
+            look_m = min(6, m - 1)
             look_s = min(3, m - 1)
             rl = h[-1] / h[-1 - look_l] - 1.0
+            rm = h[-1] / h[-1 - look_m] - 1.0
             rs = h[-1] / h[-1 - look_s] - 1.0
             rets = [math.log(h[i] / h[i - 1]) for i in range(max(1, m - 24), m)
                     if h[i] > 0 and h[i - 1] > 0]
@@ -230,17 +272,159 @@ class Bot:
             vol = clamp(vol, 0.0025, 0.018)
             z_long = rl / (vol * math.sqrt(look_l))
             z_short = rs / (vol * math.sqrt(max(look_s, 1)))
-            # Washout (negative 24h z) is good; 3h confirmation adds.
-            scores[sym] = 0.45 * z_short - 0.55 * z_long
+            scores[sym] = (z_long, z_short)
             ret_long[sym] = rl
+            ret_mid[sym] = rm
             ret_short[sym] = rs
-        return scores, ret_long, ret_short
+        # Score blend by tape: in a down/flat tape washout (negative 24h
+        # z) is good and 3h confirmation adds; as the equal-weight 24h
+        # trend turns clearly positive, fade the washout term toward a
+        # momentum score so the basket stops systematically underweighting
+        # the leaders of a rising tape even before uptrend mode engages.
+        mkt_l = sum(ret_long.values()) / len(SYMS)
+        t = clamp(mkt_l / 0.02, 0.0, 1.0)
+        w_long = 0.55 - 0.45 * t
+        w_short = 0.45 + 0.35 * t
+        for sym in SYMS:
+            z = scores[sym]
+            scores[sym] = w_short * z[1] - w_long * z[0] if isinstance(z, tuple) else 0.0
+        return scores, ret_long, ret_mid, ret_short
+
+    def trend_returns(self):
+        """Equal-weight market return over 3/6/12/24 bars (or whatever
+        history exists), as {horizon: (return, bars_used)} plus bar count."""
+        m = max((len(self.hist[s]) for s in SYMS), default=0)
+        out = {}
+        for horizon in (3, 6, 12, 24):
+            look = min(horizon, m - 1)
+            vals = []
+            if look > 0:
+                for sym in SYMS:
+                    h = self.hist[sym]
+                    if len(h) > look and h[-1 - look] > 0:
+                        vals.append(h[-1] / h[-1 - look] - 1.0)
+            out[horizon] = (sum(vals) / len(vals) if vals else 0.0,
+                            look if vals else 0)
+        return out, m
+
+    def update_up_mode(self):
+        """Hysteresis switch for the strong-uptrend posture.  Returns True
+        when the mode changed on this bar (caller rebalances at once)."""
+        trend, m = self.trend_returns()
+        if m < 3:
+            return False
+        r3, look3 = trend[3]
+        r6, look6 = trend[6]
+        r12, look12 = trend[12]
+        r24, look24 = trend[24]
+        if not self.up_mode:
+            enter = (
+                # Established uptrend, still rising (not a stale spike).
+                (look24 >= 12 and r24 > 0.032 and r6 > 0.003)
+                or (look12 >= 8 and r12 > 0.022 and r6 > 0.002)
+                # Strong recent push with confirmation.
+                or (look6 >= 4 and r6 > 0.014 and r3 > 0.003)
+                or (look6 >= 6 and r6 > 0.009 and r24 > 0.015)
+                # Ripping start: only a few bars of history, all of it up.
+                or (look3 >= 2 and r3 > 0.0095)
+            )
+            # Re-entry cooldown: after an exit, a merely adequate trend
+            # must wait, so a directionless tape cannot churn the basket
+            # in and out of the mode; only a fresh rip overrides it.
+            if enter and m - self.up_exit_at < 12:
+                enter = r6 > 0.02 or r3 > 0.014
+            if enter:
+                self.up_mode = True
+                self.up_since = m
+                return True
+            return False
+        dwell = m - self.up_since
+        sharp_break = r3 < -0.016
+        broken = (
+            r6 < -0.015
+            or (r24 < 0.0 and r6 < -0.008)
+            or (look24 >= 24 and r24 < 0.005 and r6 < -0.005)
+        )
+        if sharp_break or (dwell >= UP_MIN_DWELL and broken):
+            self.up_mode = False
+            self.up_exit_at = m
+            return True
+        return False
+
+    def up_weights(self, ret_long, ret_mid, ret_short, live):
+        """Buy-and-hold-plus weights: equal-weight base across every live
+        asset plus a momentum tilt toward recent winners, floored so the
+        basket stays broad, capped per asset, summing to full exposure."""
+        n = len(live)
+        mkt_l = sum(ret_long[s] for s in live) / n
+        mkt_m = sum(ret_mid[s] for s in live) / n
+        mkt_s = sum(ret_short[s] for s in live) / n
+        beta_sum = sum(UP_BETA[s] for s in live)
+        weights = {}
+        for sym in live:
+            base = ((1.0 - UP_BETA_STRENGTH) / n
+                    + UP_BETA_STRENGTH * UP_BETA[sym] / beta_sum)
+            tilt = clamp(
+                UP_TILT_MID * (ret_mid[sym] - mkt_m)
+                + UP_TILT_LONG * (ret_long[sym] - mkt_l)
+                + UP_TILT_SHORT * (ret_short[sym] - mkt_s),
+                UP_TILT_MIN, UP_TILT_MAX)
+            weights[sym] = clamp(base + tilt, UP_FLOOR, RIDER_CAP)
+        # Renormalise to full exposure, distributing the residual over the
+        # assets that still have room under the cap (or above the floor).
+        for _ in range(10):
+            diff = 1.0 - sum(weights.values())
+            if abs(diff) < 1e-9:
+                break
+            if diff > 0:
+                room = {s: RIDER_CAP - w for s, w in weights.items()
+                        if w < RIDER_CAP - 1e-12}
+            else:
+                room = {s: w - UP_FLOOR for s, w in weights.items()
+                        if w > UP_FLOOR + 1e-12}
+            total_room = sum(room.values())
+            if total_room <= 1e-12:
+                break
+            step = min(abs(diff), total_room)
+            for sym, r in room.items():
+                weights[sym] += (step if diff > 0 else -step) * r / total_room
+        return weights
 
     def rider_weights(self, equity, positions):
-        scores, ret_long, ret_short = self.rider_scores()
+        scores, ret_long, ret_mid, ret_short = self.rider_scores()
         live = [s for s in SYMS if self.last_price.get(s)]
         if not live:
             return {}, scores
+        if self.up_mode:
+            # Full exposure at once: no early-history ramp penalty, so the
+            # basket tracks buy-and-hold plus the momentum tilt instead of
+            # lagging it in cash.  The entry rebalance moves in full;
+            # later refreshes adjust only part-way toward the new target
+            # so winners keep running and turnover stays light.
+            weights = self.up_weights(ret_long, ret_mid, ret_short, live)
+            m = max(len(self.hist[s]) for s in live)
+            if m - self.up_since > 1 and equity > 0 and any(
+                    p["qty"] > 0 for p in positions.values()):
+                blended = {}
+                for sym in SYMS:
+                    cur = 0.0
+                    pos = positions.get(sym)
+                    if pos and self.last_price.get(sym):
+                        cur = pos["qty"] * self.last_price[sym] / equity
+                    w = cur + UP_ADJUST * (weights.get(sym, 0.0) - cur)
+                    if w > 0.005:
+                        blended[sym] = min(w, RIDER_CAP)
+                weights = blended
+            return weights, scores
+        if max(len(self.hist[s]) for s in live) <= 2:
+            # Blind first decision: with no history there is no evidence
+            # to de-risk against, and sitting in cash while a rising tape
+            # runs is the one lag that can never be recovered.  Start at
+            # a near-fully-invested buy-and-hold-plus posture (beta base,
+            # no tilt signal yet) and let the first evidence-based
+            # rebalance, or an uptrend switch, adapt it.
+            weights = self.up_weights(ret_long, ret_mid, ret_short, live)
+            return {s: 0.99 * w for s, w in weights.items()}, scores
         mkt_l = sum(ret_long[s] for s in live) / len(live)
         mkt_s = sum(ret_short[s] for s in live) / len(live)
         expo = 0.75
@@ -258,12 +442,12 @@ class Bot:
         ramp = min(1.0, 0.4 + 0.6 * max(0, m - 1) / 14.0)
         expo *= ramp
         if m >= 4:
-            if mkt_s > 0.006:
+            if mkt_s > 0.004:
                 expo = 1.0
-            elif mkt_s > 0.002:
-                expo = max(expo, 0.92)
-            elif mkt_s > 0.0005 and mkt_l > 0:
-                expo = max(expo, 0.88)
+            elif mkt_s > 0.001:
+                expo = max(expo, 0.96)
+            elif mkt_s > 0.0 and mkt_l > 0:
+                expo = max(expo, 0.93)
         # Softmax tilt over the basket, capped per asset, weakest pruned.
         ranked = sorted(live, key=lambda s: -scores[s])
         top = ranked[0]
@@ -369,13 +553,19 @@ class Bot:
         else:
             trading_index = index - self.warmup_bars
             exits = self.stop_exits(positions)
-            if trading_index % REBAL_EVERY == 0:
+            # Check the uptrend switch every bar so entry/exit is not
+            # delayed to the next scheduled rebalance; a switch rebalances
+            # immediately, otherwise uptrend mode rebalances only lightly.
+            mode_changed = self.update_up_mode()
+            rebal_every = UP_REBAL_EVERY if self.up_mode else REBAL_EVERY
+            band = UP_BAND_FRAC if self.up_mode else BAND_FRAC
+            if mode_changed or trading_index % rebal_every == 0:
                 weights, scores = self.rider_weights(equity, positions)
                 for sym in exits:
                     weights.pop(sym, None)
                 self.rider_target = dict(weights)
                 orders = self.orders_for_targets(
-                    seq, weights, BAND_FRAC, cash, equity, positions, force_exit=exits)
+                    seq, weights, band, cash, equity, positions, force_exit=exits)
                 # Trade-count guard: never finish a quiet window under the
                 # minimum-trades bar; rotate a small slice if still short.
                 if trading_index >= 36 and self.orders_sent + len(orders) < 8 and equity > 0:
@@ -390,6 +580,12 @@ class Bot:
                 if self.rider_target:
                     for sym in exits:
                         self.rider_target.pop(sym, None)
+            elif self.up_mode and equity > 0 and cash > max(0.0015 * equity, 15.0):
+                # Sweep residual cash (the buy cap leaves a sliver, and
+                # settled sell proceeds arrive a bar late) into the assets
+                # below their uptrend targets, so exposure really is full
+                # instead of leaking a percent or two in cash.
+                orders = self.sweep_orders(seq, cash, equity, positions)
             elif self.rider_target and equity > 0 and cash > 0.03 * equity:
                 # Complete a rotation whose buys were cash-capped at the
                 # rebalance bar, now that sell proceeds have settled.
@@ -397,6 +593,40 @@ class Bot:
                     seq, self.rider_target, BAND_FRAC, cash, equity, positions)
         self.orders_sent += len(orders)
         return {"type": "reply", "seq": seq, "orders": orders}
+
+    def sweep_orders(self, seq, cash, equity, positions):
+        target = self.rider_target or {}
+        rooms = {}
+        for sym in SYMS:
+            price = self.last_price.get(sym)
+            if not price:
+                continue
+            pos = positions.get(sym)
+            cur = pos["qty"] * price / equity if pos else 0.0
+            room = min(target.get(sym, 0.0), RIDER_CAP) - cur
+            if room > 0.001:
+                rooms[sym] = room
+        total_room = sum(rooms.values())
+        if not rooms or total_room <= 0:
+            return []
+        # Redeploy in one bar across every asset below target, pro-rata
+        # to its room, rather than dribbling back in asset by asset.
+        budget = min(0.995 * cash, total_room * equity)
+        orders = []
+        for sym in SYMS:
+            if sym not in rooms:
+                continue
+            notional = budget * rooms[sym] / total_room
+            if notional < MIN_NOTIONAL_USDC:
+                continue
+            orders.append({
+                "side": "buy",
+                "client_id": "%s-s%d" % (seq, len(orders)),
+                "symbol": sym,
+                "notional_quote_units": str(int(notional * 1e6)),
+                "max_slippage_bps": MAX_SLIPPAGE_BPS,
+            })
+        return orders[:16]
 
     def guard_orders(self, seq, scores, cash, equity, positions):
         orders = []
